@@ -75,11 +75,16 @@ func (b *batcher) start(ctx context.Context) {
 	}()
 }
 
-func (b *batcher) add(fill func(plog.LogRecord), size int) {
+// add copia a linha: o buffer de leitura volta ao socket em seguida.
+func (b *batcher) add(line []byte, transport, peer string, at time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	fill(b.records.AppendEmpty())
-	b.bytes += size
+	r := b.records.AppendEmpty()
+	r.Body().SetStr(string(line))
+	r.SetObservedTimestamp(pcommon.NewTimestampFromTime(at))
+	r.Attributes().PutStr("net.transport", transport)
+	r.Attributes().PutStr("net.peer.ip", peer)
+	b.bytes += len(line)
 	if b.records.Len() >= b.cfg.MaxEvents || b.bytes >= b.cfg.MaxBytes {
 		b.flushLocked()
 	}
@@ -108,28 +113,4 @@ func (b *batcher) close() {
 	b.out = nil // um tique atrasado do flush não escreve em canal fechado
 	b.mu.Unlock()
 	b.wg.Wait()
-}
-
-// addUDP copia a linha: o buffer de leitura volta ao socket em seguida.
-func (b *batcher) addUDP(line []byte, peer string, at time.Time) {
-	b.add(func(r plog.LogRecord) {
-		r.Body().SetStr(string(line))
-		r.SetObservedTimestamp(pcommon.NewTimestampFromTime(at))
-		// Os mesmos nomes que o tcp_log usa com add_attributes.
-		r.Attributes().PutStr("net.transport", "IP.UDP")
-		r.Attributes().PutStr("net.peer.ip", peer)
-	}, len(line))
-}
-
-// consumeTCP recebe os lotes do tcp_log, fixos em 100 linhas ou 100 ms na v0.167.0:
-// um por requisição estouraria o limite do servidor a partir de mil eventos/s.
-func (b *batcher) consumeTCP(_ context.Context, logs plog.Logs) error {
-	for _, rl := range logs.ResourceLogs().All() {
-		for _, sl := range rl.ScopeLogs().All() {
-			for _, rec := range sl.LogRecords().All() {
-				b.add(rec.MoveTo, len(rec.Body().Str()))
-			}
-		}
-	}
-	return nil
 }

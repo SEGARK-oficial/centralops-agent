@@ -23,6 +23,7 @@ import (
 type part struct {
 	ID    string `json:"id"`
 	Items int    `json:"items"`
+	At    int64  `json:"at,omitempty"` // quando entrou na fila, em segundos Unix
 	body  []byte // NDJSON em gzip
 }
 
@@ -50,9 +51,7 @@ type event struct {
 	Agent   agentMeta `json:"_agent"`
 }
 
-// agentMeta leva o que só a borda sabe. O instante de recepção em nanossegundos
-// ainda separa duas linhas idênticas num servidor que não conheça o batch-id e
-// deduplique pelo conteúdo do evento.
+// agentMeta leva o que só a borda sabe. O servidor escolhe a integração pelo peer.
 type agentMeta struct {
 	ReceivedAt string `json:"received_at"`
 	Peer       string `json:"peer,omitempty"`
@@ -80,28 +79,17 @@ func newBatch(_ context.Context, logs plog.Logs) (xexporterhelper.Request, error
 	if err != nil {
 		return nil, err
 	}
-	p := part{ID: rand.Text(), Items: logs.LogRecordCount(), body: body}
+	p := part{ID: rand.Text(), Items: logs.LogRecordCount(), At: time.Now().Unix(), body: body}
 	return &batch{part: p, pending: []part{p}}, nil
 }
 
 func writeNDJSON(w io.Writer, logs plog.Logs) error {
-	var line bytes.Buffer
-	enc := json.NewEncoder(&line)
+	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false) // "<189>" viraria "\u003c189\u003e" em toda linha
 	for _, rl := range logs.ResourceLogs().All() {
 		for _, sl := range rl.ScopeLogs().All() {
 			for _, rec := range sl.LogRecords().All() {
-				line.Reset()
 				if err := enc.Encode(toEvent(rec)); err != nil {
-					return err
-				}
-				// Servidor até a v2.30 separa as linhas com str.splitlines(), que também
-				// quebra em U+0085; o JSON permite esse caractere cru dentro de um texto.
-				raw := line.Bytes()
-				if bytes.Contains(raw, nel) {
-					raw = bytes.ReplaceAll(raw, nel, []byte(`\u0085`))
-				}
-				if _, err := w.Write(raw); err != nil {
 					return err
 				}
 			}
@@ -110,8 +98,6 @@ func writeNDJSON(w io.Writer, logs plog.Logs) error {
 	return nil
 }
 
-var nel = []byte("\u0085")
-
 func toEvent(rec plog.LogRecord) event {
 	at := rec.ObservedTimestamp()
 	if at == 0 {
@@ -119,12 +105,11 @@ func toEvent(rec plog.LogRecord) event {
 	}
 	e := event{Message: rec.Body().AsString()}
 	e.Agent.ReceivedAt = at.AsTime().Format(time.RFC3339Nano)
-	// Nomes que o tcp_log grava com add_attributes; o UDP usa os mesmos.
 	if v, ok := rec.Attributes().Get("net.peer.ip"); ok {
 		e.Agent.Peer = v.Str()
 	}
 	if v, ok := rec.Attributes().Get("net.transport"); ok {
-		e.Agent.Transport = strings.ToLower(strings.TrimPrefix(v.Str(), "IP."))
+		e.Agent.Transport = v.Str()
 	}
 	return e
 }
@@ -151,8 +136,8 @@ func (p part) split() (first, second part, err error) {
 	if !strings.Contains(prefix, "-") {
 		prefix += "-"
 	}
-	first = part{ID: prefix + "0", Items: half}
-	second = part{ID: prefix + "1", Items: p.Items - half}
+	first = part{ID: prefix + "0", Items: half, At: p.At}
+	second = part{ID: prefix + "1", Items: p.Items - half, At: p.At}
 	for _, h := range []struct {
 		dst *part
 		src []byte

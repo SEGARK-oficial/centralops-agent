@@ -1,0 +1,57 @@
+# Agente do CentralOps. O endereço e a credencial ficam em agent.env e em token,
+# gravados por "centralops-agent enroll". Depois de mudar este arquivo:
+#   sudo systemctl restart centralops-agent
+
+receivers:
+  centralops_syslog:
+    udp:
+      endpoint: 0.0.0.0:514
+    tcp:
+      endpoint: 0.0.0.0:514
+    # Syslog com TLS. O serviço precisa conseguir ler a chave:
+    #   sudo chown root:centralops-agent /etc/centralops-agent/syslog.key
+    #   sudo chmod 640 /etc/centralops-agent/syslog.key
+    # tls:
+    #   endpoint: 0.0.0.0:6514
+    #   cert_file: /etc/centralops-agent/syslog.crt
+    #   key_file: /etc/centralops-agent/syslog.key
+
+exporters:
+  centralops:
+    endpoint: ${env:CENTRALOPS_URL}/api/ingest/agent/events
+    token_file: /etc/centralops-agent/token
+    tls:
+      ca_file: ${env:CENTRALOPS_CA_FILE:-}
+    queue:
+      storage: file_storage
+      # Espaço em disco para os eventos enquanto o CentralOps não responde.
+      # São lotes comprimidos: 1 GiB guarda perto de 5 a 10 GiB de log.
+      max_bytes: 1073741824
+
+extensions:
+  file_storage:
+    directory: /var/lib/centralops-agent
+    fsync: true   # sem isto, uma queda de energia apaga eventos já recebidos
+  centralops_heartbeat:
+    endpoint: ${env:CENTRALOPS_URL}/api/ingest/agent/heartbeat
+    token_file: /etc/centralops-agent/token
+    metrics_url: http://127.0.0.1:18514/metrics
+    tls:
+      ca_file: ${env:CENTRALOPS_CA_FILE:-}
+
+service:
+  extensions: [file_storage, centralops_heartbeat]
+  pipelines:
+    logs:
+      receivers: [centralops_syslog]
+      exporters: [centralops]
+  telemetry:
+    logs:
+      # Sem isto, cada linha do journal repete nome, versão e um id aleatório.
+      disable_zap_resource: true
+      encoding: console
+      disable_stacktrace: true
+      disable_caller: true
+    metrics:
+      readers:
+        - pull: { exporter: { prometheus: { host: 127.0.0.1, port: 18514 } } }

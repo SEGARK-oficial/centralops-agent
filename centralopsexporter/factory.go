@@ -1,5 +1,5 @@
-// Package centralopsexporter envia lotes de log ao endpoint de ingestão do
-// CentralOps (POST /api/ingest/{stream}) com fila em disco.
+// Package centralopsexporter envia lotes de log ao CentralOps
+// (POST /api/ingest/agent/events) com fila em disco.
 //
 // Garantia: um lote só sai do disco depois de um 2xx do servidor, e toda
 // retentativa dele, inclusive depois de um kill -9, leva o mesmo
@@ -26,12 +26,11 @@ const minQueueBytes = 64 << 20
 // Config do exportador. Retentativa e bloqueio não são configuráveis de
 // propósito: qualquer outro valor quebraria a garantia do pacote.
 type Config struct {
-	// endpoint (https://host/api/ingest/<stream>), tls, proxy_url, timeout…
+	// endpoint (https://host/api/ingest/agent/events), tls, proxy_url, timeout…
 	confighttp.ClientConfig `mapstructure:",squash"`
 
-	// O token nunca é um valor da configuração: só o NOME da variável de ambiente
-	// ou o caminho do arquivo. O arquivo é relido a cada envio (rotação sem reinício).
-	TokenEnv  string `mapstructure:"token_env"`
+	// O token nunca é um valor da configuração, só o caminho do arquivo. Ele é relido
+	// a cada envio: registrar o agente de novo não exige reiniciar.
 	TokenFile string `mapstructure:"token_file"`
 
 	Queue QueueConfig `mapstructure:"queue"`
@@ -51,10 +50,10 @@ type QueueConfig struct {
 func (c *Config) Validate() error {
 	var errs []error
 	if u, err := url.Parse(c.Endpoint); err != nil || u.Scheme != "https" || u.Host == "" {
-		errs = append(errs, errors.New("endpoint precisa ser https://<host>/api/ingest/<stream>"))
+		errs = append(errs, errors.New("endpoint precisa ser https://<host>/api/ingest/agent/events"))
 	}
-	if (c.TokenEnv == "") == (c.TokenFile == "") {
-		errs = append(errs, errors.New("defina token_env ou token_file (um dos dois)"))
+	if c.TokenFile == "" {
+		errs = append(errs, errors.New("token_file é obrigatório"))
 	}
 	if c.Queue.Storage == (component.ID{}) {
 		errs = append(errs, errors.New("queue.storage é obrigatório: sem disco não há garantia de entrega"))
@@ -71,7 +70,7 @@ func (c *Config) Validate() error {
 // NewFactory registra o exportador no Collector.
 func NewFactory() exporter.Factory {
 	return exporter.NewFactory(Type, createDefaultConfig,
-		exporter.WithLogs(createLogs, component.StabilityLevelDevelopment))
+		exporter.WithLogs(createLogs, component.StabilityLevelBeta))
 }
 
 func createDefaultConfig() component.Config {

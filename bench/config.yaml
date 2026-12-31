@@ -1,4 +1,4 @@
-# O exemplo do produto, com o que a bancada precisa mudar.
+# A configuração do pacote, com o que a bancada precisa mudar.
 receivers:
   centralops_syslog:
     udp:
@@ -7,8 +7,8 @@ receivers:
       receive_buffer_bytes: ${env:RCVBUF}
 exporters:
   centralops:
-    endpoint: https://servidor/api/ingest/traffic
-    token_env: CENTRALOPS_INGEST_TOKEN
+    endpoint: https://servidor/api/ingest/agent/events
+    token_file: /etc/centralops-agent/token
     tls: { ca_file: /shared/ca.pem }
     queue: { storage: file_storage }
 extensions:

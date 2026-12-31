@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strconv"
-	"strings"
+	"sync"
 	"time"
 
+	"github.com/SEGARK-oficial/centralops-agent/internal/credential"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configretry"
@@ -22,6 +22,7 @@ import (
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
 	"go.opentelemetry.io/collector/exporter/exporterhelper/xexporterhelper"
 	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 )
@@ -42,15 +43,27 @@ type logsExporter struct {
 	stop     context.CancelFunc
 	stopped  context.Context
 	rejected metric.Int64Counter
+
+	mu       sync.Mutex
+	inFlight map[string]int64 // id do lote -> quando entrou na fila
+	warnedAt time.Time
 }
 
 func newLogsExporter(ctx context.Context, set exporter.Settings, cfg *Config) (exporter.Logs, error) {
-	e := &logsExporter{cfg: cfg, settings: set.TelemetrySettings, agent: set.BuildInfo.Command + "/" + set.BuildInfo.Version}
+	e := &logsExporter{cfg: cfg, settings: set.TelemetrySettings, agent: set.BuildInfo.Command + "/" + set.BuildInfo.Version,
+		inFlight: map[string]int64{}}
 	e.stopped, e.stop = context.WithCancel(context.Background())
-	var err error
-	e.rejected, err = set.MeterProvider.Meter(Type.String()).Int64Counter("centralops_agent_rejected_events",
-		metric.WithDescription("Eventos que o servidor recusou dentro de um lote aceito (207)."))
-	if err != nil {
+	meter := set.MeterProvider.Meter(Type.String())
+	var errC, errG error
+	e.rejected, errC = meter.Int64Counter("centralops_agent_rejected_events",
+		metric.WithDescription("Eventos que o servidor recusou dentro de um lote aceito (207), por motivo."))
+	_, errG = meter.Int64ObservableGauge("centralops_agent_oldest_batch_age_seconds",
+		metric.WithDescription("Idade do lote mais antigo ainda não confirmado pelo servidor."),
+		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+			o.Observe(e.oldestAge(time.Now()))
+			return nil
+		}))
+	if err := errors.Join(errC, errG); err != nil {
 		return nil, err
 	}
 
@@ -67,6 +80,7 @@ func newLogsExporter(ctx context.Context, set exporter.Settings, cfg *Config) (e
 	queue.StorageID = configoptional.Some(configstorage.ID(cfg.Queue.Storage))
 	queue.Batch = configoptional.None[exporterhelper.BatchConfig]()
 
+	var err error
 	e.Logs, err = xexporterhelper.NewLogsRequest(ctx, set, newBatch, e.push,
 		exporterhelper.WithStart(e.startClient),
 		exporterhelper.WithRetry(retry),
@@ -78,8 +92,8 @@ func newLogsExporter(ctx context.Context, set exporter.Settings, cfg *Config) (e
 }
 
 func (e *logsExporter) startClient(ctx context.Context, host component.Host) error {
-	if e.cfg.TokenEnv != "" && os.Getenv(e.cfg.TokenEnv) == "" {
-		return fmt.Errorf("variável de ambiente %s (token de ingestão) está vazia", e.cfg.TokenEnv)
+	if _, err := credential.Read(e.cfg.TokenFile); err != nil {
+		return fmt.Errorf("agente sem registro (rode centralops-agent enroll): %w", err)
 	}
 	client, err := e.cfg.ToClient(ctx, host.GetExtensions(), e.settings)
 	if err != nil {
@@ -127,6 +141,7 @@ func (e *logsExporter) ConsumeLogs(ctx context.Context, logs plog.Logs) error {
 // apagaria o lote da fila. 400, 401, 404… são retentados até alguém corrigir.
 func (e *logsExporter) push(ctx context.Context, r xexporterhelper.Request) error {
 	b := r.(*batch)
+	e.track(b.part)
 	for len(b.pending) > 0 {
 		p := b.pending[0]
 		err := e.post(ctx, p)
@@ -145,11 +160,38 @@ func (e *logsExporter) push(ctx context.Context, r xexporterhelper.Request) erro
 			return fmt.Errorf("lote %s: %w", p.ID, err)
 		}
 	}
+	e.untrack(b.part)
 	return nil
 }
 
+// track segue os lotes em envio. A fila sai em ordem, então o mais antigo de todos
+// está sempre entre eles, inclusive enquanto espera a próxima tentativa.
+func (e *logsExporter) track(p part) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.inFlight[p.ID] = p.At
+}
+
+func (e *logsExporter) untrack(p part) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.inFlight, p.ID)
+}
+
+func (e *logsExporter) oldestAge(now time.Time) int64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	oldest := now.Unix()
+	for _, at := range e.inFlight {
+		if at > 0 { // zero: gravado por uma versão sem o campo
+			oldest = min(oldest, at)
+		}
+	}
+	return now.Unix() - oldest
+}
+
 func (e *logsExporter) post(ctx context.Context, p part) error {
-	token, err := e.token()
+	token, err := credential.Read(e.cfg.TokenFile)
 	if err != nil {
 		return err
 	}
@@ -180,7 +222,7 @@ func (e *logsExporter) post(ctx context.Context, p part) error {
 	case resp.StatusCode == http.StatusRequestEntityTooLarge:
 		return errTooLarge
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-		err = fmt.Errorf("token de ingestão recusado (%s); a fila continua em disco até o token ser trocado", resp.Status)
+		err = fmt.Errorf("o CentralOps recusou este agente (%s); os eventos continuam em disco até ele ser registrado de novo", resp.Status)
 	default:
 		err = fmt.Errorf("servidor respondeu %s: %.200q", resp.Status, body)
 	}
@@ -198,32 +240,44 @@ func (e *logsExporter) confirm(ctx context.Context, p part, body []byte) error {
 		ParseErrors int64  `json:"parse_errors"`
 		TypeErrors  int64  `json:"type_errors"`
 		Oversized   int64  `json:"oversized"`
-		Detail      string `json:"error_detail"`
+		// Origem sem fonte cadastrada e linha que nenhuma regra classificou.
+		UnknownSource int64  `json:"unknown_source"`
+		Unclassified  int64  `json:"unclassified"`
+		Detail        string `json:"error_detail"`
 	}
 	if err := json.Unmarshal(body, &r); err != nil || r.Accepted == nil {
 		return fmt.Errorf("resposta 2xx não é do endpoint de ingestão: %.200q", body)
 	}
-	if n := r.ParseErrors + r.TypeErrors + r.Oversized; n > 0 {
-		e.rejected.Add(ctx, n)
-		e.settings.Logger.Warn("servidor recusou eventos do lote",
-			zap.String("batch_id", p.ID), zap.Int64("events", n), zap.String("detail", r.Detail))
+	var refused int64
+	for _, x := range []struct {
+		reason string
+		n      int64
+	}{
+		{"invalid", r.ParseErrors + r.TypeErrors}, {"oversized", r.Oversized},
+		{"unknown_source", r.UnknownSource}, {"unclassified", r.Unclassified},
+	} {
+		if x.n > 0 {
+			refused += x.n
+			e.rejected.Add(ctx, x.n, metric.WithAttributes(attribute.String("reason", x.reason)))
+		}
+	}
+	if refused > 0 && e.warnNow() {
+		e.settings.Logger.Warn("o CentralOps descartou parte do lote",
+			zap.Int64("unknown_source", r.UnknownSource), zap.Int64("unclassified", r.Unclassified),
+			zap.Int64("oversized", r.Oversized), zap.Int64("invalid", r.ParseErrors+r.TypeErrors), zap.String("detail", r.Detail))
 	}
 	return nil
 }
 
-func (e *logsExporter) token() (string, error) {
-	if e.cfg.TokenEnv != "" {
-		return os.Getenv(e.cfg.TokenEnv), nil
+// warnNow: um equipamento sem cadastro repetiria o aviso a cada lote.
+func (e *logsExporter) warnNow() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if time.Since(e.warnedAt) < time.Minute {
+		return false
 	}
-	raw, err := os.ReadFile(e.cfg.TokenFile)
-	if err != nil {
-		return "", err
-	}
-	token := strings.TrimSpace(string(raw))
-	if token == "" {
-		return "", fmt.Errorf("arquivo de token %s está vazio", e.cfg.TokenFile)
-	}
-	return token, nil
+	e.warnedAt = time.Now()
+	return true
 }
 
 // retryAfter aceita as duas formas da RFC 9110: segundos ou data.

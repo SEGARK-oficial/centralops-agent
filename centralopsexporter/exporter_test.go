@@ -27,10 +27,11 @@ import (
 	"go.opentelemetry.io/collector/extension/xextension/storage"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.uber.org/zap"
 )
 
-const testToken = "coi_1_teste"
+const testToken = "coa_1_teste"
 
 var storageID = component.MustNewID("file_storage")
 
@@ -203,9 +204,9 @@ func (h host) GetExtensions() map[component.ID]component.Component { return h }
 
 func testConfig(endpoint, caFile string) *Config {
 	cfg := createDefaultConfig().(*Config)
-	cfg.Endpoint = endpoint + "/api/ingest/traffic"
+	cfg.Endpoint = endpoint + "/api/ingest/agent/events"
 	cfg.TLS.CAFile = caFile
-	cfg.TokenEnv = "CENTRALOPS_INGEST_TOKEN"
+	cfg.TokenFile = tokenFile
 	cfg.Queue.Storage = storageID
 	return cfg
 }
@@ -258,7 +259,7 @@ func makeLogs(messages ...string) plog.Logs {
 		r.Body().SetStr(m)
 		r.SetObservedTimestamp(pcommon.NewTimestampFromTime(time.Now()))
 		r.Attributes().PutStr("net.peer.ip", "192.0.2.10")
-		r.Attributes().PutStr("net.transport", "IP.UDP")
+		r.Attributes().PutStr("net.transport", "udp")
 	}
 	return logs
 }
@@ -281,8 +282,13 @@ func eventually(t testing.TB, what string, limit time.Duration, ok func() bool) 
 	t.Fatalf("não aconteceu em %s: %s", limit, what)
 }
 
+// tokenFile vale para o processo e para o filho que o teste de kill -9 cria.
+var tokenFile = filepath.Join(os.TempDir(), fmt.Sprintf("centralops-agent-test-%d", os.Getuid()))
+
 func TestMain(m *testing.M) {
-	os.Setenv("CENTRALOPS_INGEST_TOKEN", testToken)
+	if err := os.WriteFile(tokenFile, []byte(testToken+"\n"), 0o600); err != nil {
+		panic(err)
+	}
 	if os.Getenv(childEnv) != "" {
 		childMain()
 		return
@@ -354,7 +360,7 @@ func TestRetryAfterIsRespected(t *testing.T) {
 func TestTokenFileIsReadAgain(t *testing.T) {
 	s := newIngest(t, always(200))
 	cfg := testConfig(s.URL, s.caFile(t))
-	cfg.TokenEnv, cfg.TokenFile = "", filepath.Join(t.TempDir(), "token")
+	cfg.TokenFile = filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(cfg.TokenFile, []byte("revogado\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -370,6 +376,88 @@ func TestTokenFileIsReadAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, "entrega com o token novo", 10*time.Second, func() bool { return len(s.accepted()) == 1 })
+}
+
+func TestStartWithoutEnrollmentFails(t *testing.T) {
+	cfg := testConfig("https://centralops.example.com", "")
+	cfg.TokenFile = filepath.Join(t.TempDir(), "token")
+	_, err := startExporter(t, cfg, &life{disk: &disk{data: map[string][]byte{}}})
+	if err == nil || !strings.Contains(err.Error(), "enroll") {
+		t.Fatalf("queria um erro que mande registrar, veio %v", err)
+	}
+}
+
+// Origem sem cadastro não é erro do lote: ele sai da fila e a perda é contada.
+func TestPartialAcceptIsCounted(t *testing.T) {
+	s := newIngest(t, nil)
+	s.setReply(func(w http.ResponseWriter, p post) int {
+		w.WriteHeader(http.StatusMultiStatus)
+		fmt.Fprint(w, `{"accepted":1,"parse_errors":0,"type_errors":0,"oversized":1,"unknown_source":3,"unclassified":2,"error_detail":null}`)
+		return http.StatusMultiStatus
+	})
+	tel := componenttest.NewTelemetry()
+	set := exportertest.NewNopSettings(Type)
+	set.TelemetrySettings = tel.NewTelemetrySettings()
+	e, err := NewFactory().CreateLogs(t.Context(), set, testConfig(s.URL, s.caFile(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Start(t.Context(), host{storageID: &life{disk: &disk{data: map[string][]byte{}}}}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = e.Shutdown(context.Background()) }()
+	if err := e.ConsumeLogs(t.Context(), makeLogs(numbered("fw", 7)...)); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int64{}
+	eventually(t, "a contagem", 5*time.Second, func() bool {
+		m, err := tel.GetMetric("centralops_agent_rejected_events")
+		if err != nil {
+			return false
+		}
+		for _, p := range m.Data.(metricdata.Sum[int64]).DataPoints {
+			reason, _ := p.Attributes.Value("reason")
+			got[reason.AsString()] = p.Value
+		}
+		return true
+	})
+	if want := map[string]int64{"oversized": 1, "unknown_source": 3, "unclassified": 2}; !maps.Equal(got, want) {
+		t.Fatalf("contou %v, queria %v", got, want)
+	}
+	time.Sleep(1500 * time.Millisecond) // a primeira retentativa sairia em ~1 s
+	if n := len(s.all()); n != 1 {
+		t.Fatalf("o lote foi enviado %d vezes", n)
+	}
+}
+
+// A idade conta desde a gravação do lote e atravessa o reinício do agente.
+func TestOldestBatchAge(t *testing.T) {
+	s := newIngest(t, always(503))
+	e, err := startExporter(t, testConfig(s.URL, s.caFile(t)), &life{disk: &disk{data: map[string][]byte{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	le := e.(*onceExporter).Logs.(*logsExporter)
+	if age := le.oldestAge(time.Now()); age != 0 {
+		t.Fatalf("fila vazia com idade %d", age)
+	}
+	if err := e.ConsumeLogs(t.Context(), makeLogs("<13>a")); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a recusa", 5*time.Second, func() bool { return len(s.all()) > 0 })
+	if age := le.oldestAge(time.Now().Add(time.Hour)); age < 3600 || age > 3605 {
+		t.Fatalf("idade %d uma hora depois", age)
+	}
+	s.setReply(always(200))
+	eventually(t, "a fila esvaziar", 10*time.Second, func() bool { return le.oldestAge(time.Now().Add(time.Hour)) == 0 })
+	raw, err := encoding{zap.NewNop()}.Marshal(t.Context(), &batch{part: part{ID: "A", Items: 1, At: 1798714800}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, r, err := encoding{zap.NewNop()}.Unmarshal(raw)
+	if err != nil || r.(*batch).At != 1798714800 {
+		t.Fatalf("a idade não foi gravada: %q %v", raw, err)
+	}
 }
 
 // ── divisão no 413 ──────────────────────────────────────────────────────────
@@ -533,7 +621,8 @@ func TestEventEncoding(t *testing.T) {
 	eventually(t, "entrega", 5*time.Second, func() bool { return len(s.accepted()) == 1 })
 	zr, _ := gzip.NewReader(strings.NewReader(s.accepted()[0].body))
 	line, _ := io.ReadAll(zr)
-	want := `{"message":"<189>a \"b\" \\ \u0085 \u2028 \u0000 ção <x>","_agent":{"received_at":"2026-12-31T10:00:00.123456789Z","peer":"192.0.2.10","transport":"udp"}}` + "\n"
+	want := `{"message":"<189>a \"b\" \\ NEL \u2028 \u0000 ção <x>","_agent":{"received_at":"2026-12-31T10:00:00.123456789Z","peer":"192.0.2.10","transport":"udp"}}` + "\n"
+	want = strings.Replace(want, "NEL", "\u0085", 1)
 	if string(line) != want {
 		t.Fatalf("\nveio  %s\nqueria %s", line, want)
 	}
@@ -545,9 +634,8 @@ func TestValidate(t *testing.T) {
 		t.Fatalf("configuração boa recusada: %v", err)
 	}
 	for name, change := range map[string]func(*Config){
-		"http sem TLS":   func(c *Config) { c.Endpoint = "http://centralops.example.com/api/ingest/traffic" },
-		"sem token":      func(c *Config) { c.TokenEnv = "" },
-		"dois tokens":    func(c *Config) { c.TokenFile = "/run/secrets/token" },
+		"http sem TLS":   func(c *Config) { c.Endpoint = "http://centralops.example.com/api/ingest/agent/events" },
+		"sem token":      func(c *Config) { c.TokenFile = "" },
 		"sem disco":      func(c *Config) { c.Queue.Storage = component.ID{} },
 		"fila minúscula": func(c *Config) { c.Queue.MaxBytes = 1 << 20 },
 		"sem envio":      func(c *Config) { c.Queue.Consumers = 0 },

@@ -1,17 +1,19 @@
 package syslogreceiver
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
 	"time"
 
-	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/tcplogreceiver"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/receiver"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 )
@@ -24,49 +26,58 @@ const (
 )
 
 type syslogReceiver struct {
-	cfg      *Config
-	settings receiver.Settings
-	batcher  *batcher
-	tcp      receiver.Logs // nil sem o bloco tcp
-	conns    []*net.UDPConn
-	readers  sync.WaitGroup
-	cancel   context.CancelFunc
-	received metric.Int64Counter
-	meter    metric.Meter
+	cfg       *Config
+	settings  receiver.Settings
+	batcher   *batcher
+	streams   []*streamListener
+	conns     []*net.UDPConn
+	readers   sync.WaitGroup
+	cancel    context.CancelFunc
+	received  map[string]receivedCounter // por transporte
+	truncated metric.Int64Counter
+	meter     metric.Meter
 }
 
-func newSyslogReceiver(ctx context.Context, set receiver.Settings, cfg *Config, next consumer.Logs) (*syslogReceiver, error) {
+type receivedCounter struct {
+	metric.Int64Counter
+	attrs metric.AddOption
+}
+
+func newSyslogReceiver(set receiver.Settings, cfg *Config, next consumer.Logs) (*syslogReceiver, error) {
 	r := &syslogReceiver{cfg: cfg, settings: set, meter: set.MeterProvider.Meter(Type.String())}
-	var errR, errL error
-	r.received, errR = r.meter.Int64Counter("centralops_agent_udp_received_datagrams",
-		metric.WithDescription("Datagramas syslog lidos do socket."))
+	received, errR := r.meter.Int64Counter("centralops_agent_received_events",
+		metric.WithDescription("Eventos syslog recebidos, por transporte."))
 	lost, errL := r.meter.Int64Counter("centralops_agent_lost_events",
 		metric.WithDescription("Eventos perdidos entre a memória e a fila em disco."))
-	if err := errors.Join(errR, errL); err != nil {
+	truncated, errT := r.meter.Int64Counter("centralops_agent_truncated_events",
+		metric.WithDescription("Mensagens cortadas em max_message_bytes."))
+	if err := errors.Join(errR, errL, errT); err != nil {
 		return nil, err
 	}
-	r.batcher = newBatcher(cfg.Batch, next, set.Logger, lost)
-	if tcpCfg := cfg.TCP.Get(); tcpCfg != nil {
-		sink, err := consumer.NewLogs(r.batcher.consumeTCP, consumer.WithCapabilities(consumer.Capabilities{MutatesData: true}))
-		if err != nil {
-			return nil, err
-		}
-		f := tcplogreceiver.NewFactory()
-		tcpSet := set
-		tcpSet.ID = component.NewIDWithName(f.Type(), set.ID.String())
-		if r.tcp, err = f.CreateLogs(ctx, tcpSet, tcpCfg, sink); err != nil {
-			return nil, err
-		}
+	r.truncated = truncated
+	r.received = map[string]receivedCounter{}
+	for _, t := range []string{"udp", "tcp", "tls"} {
+		r.received[t] = receivedCounter{received, metric.WithAttributeSet(attribute.NewSet(attribute.String("transport", t)))}
 	}
+	r.batcher = newBatcher(cfg.Batch, next, set.Logger, lost)
 	return r, nil
 }
 
-func (r *syslogReceiver) Start(_ context.Context, host component.Host) error {
+func (r *syslogReceiver) Start(startCtx context.Context, _ component.Host) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
 	r.batcher.start(ctx)
-	if r.tcp != nil {
-		if err := r.tcp.Start(ctx, host); err != nil {
+	if tcp := r.cfg.TCP.Get(); tcp != nil {
+		if err := r.listenStream(ctx, *tcp, "tcp", nil); err != nil {
+			return err
+		}
+	}
+	if t := r.cfg.TLS.Get(); t != nil {
+		tlsCfg, err := t.LoadTLSConfig(startCtx)
+		if err != nil {
+			return fmt.Errorf("tls: %w", err)
+		}
+		if err := r.listenStream(ctx, t.TCPConfig, "tls", tlsCfg); err != nil {
 			return err
 		}
 	}
@@ -93,6 +104,19 @@ func (r *syslogReceiver) Start(_ context.Context, host component.Host) error {
 	return nil
 }
 
+// accept entrega uma mensagem já separada ao lote.
+func (r *syslogReceiver) accept(line []byte, transport, peer string) {
+	r.batcher.add(line, transport, peer, time.Now())
+	c := r.received[transport]
+	c.Add(context.Background(), 1, c.attrs)
+}
+
+func (r *syslogReceiver) countTruncated(n int) {
+	if n > 0 {
+		r.truncated.Add(context.Background(), int64(n))
+	}
+}
+
 // setReceiveBuffer registra o que o kernel DEU, não o que foi pedido: acima de
 // rmem_max ele corta sem erro, e o corte só aparece como perda numa rajada.
 func (r *syslogReceiver) setReceiveBuffer(conn *net.UDPConn, want int) {
@@ -103,7 +127,7 @@ func (r *syslogReceiver) setReceiveBuffer(conn *net.UDPConn, want int) {
 	case err != nil:
 		log.Warn("não foi possível ajustar o buffer do socket UDP", zap.Error(err))
 	case got < want:
-		log.Warn("buffer do socket UDP menor que o pedido: aumente net.core.rmem_max ou dê CAP_NET_ADMIN ao agente")
+		log.Warn("buffer do socket UDP menor que o pedido: aumente net.core.rmem_max")
 	default:
 		log.Info("socket UDP pronto")
 	}
@@ -143,27 +167,32 @@ func (r *syslogReceiver) read(conn *net.UDPConn) {
 			time.Sleep(10 * time.Millisecond) // erro persistente não vira laço quente
 			continue
 		}
-		r.received.Add(context.Background(), 1)
-		line := trimLine(buf[:n])
-		if len(line) == 0 {
-			continue
-		}
 		if a := from.Addr(); a != lastAddr {
-			lastAddr, peer = a, a.Unmap().String()
+			lastAddr, peer = a, a.Unmap().WithZone("").String()
 		}
-		r.batcher.addUDP(line, peer, time.Now())
+		r.datagram(buf[:n], peer)
 	}
 }
 
-// trimLine tira só o terminador; o resto da linha é do servidor.
-func trimLine(b []byte) []byte {
-	for len(b) > 0 && (b[len(b)-1] == '\n' || b[len(b)-1] == '\r' || b[len(b)-1] == 0) {
-		b = b[:len(b)-1]
+// datagram: a RFC 5426 manda uma mensagem por datagrama, mas há remetente que junta
+// várias. A regra do TCP separa as que têm <PRI> e mantém a quebra de linha interna.
+func (r *syslogReceiver) datagram(data []byte, peer string) {
+	line := bytes.TrimRight(data, "\r\n\x00")
+	if len(line) == 0 {
+		return
 	}
-	return b
+	if line[0] == '<' && bytes.IndexAny(line, "\n\x00") < 0 && len(line) <= r.cfg.MaxMessageBytes {
+		r.accept(line, "udp", peer) // o caso comum, sem copiar
+		return
+	}
+	f := framer{max: r.cfg.MaxMessageBytes}
+	emit := func(m []byte) { r.accept(m, "udp", peer) }
+	f.feed(data, emit)
+	f.flush(emit)
+	r.countTruncated(f.truncated)
 }
 
-func (r *syslogReceiver) Shutdown(ctx context.Context) error {
+func (r *syslogReceiver) Shutdown(context.Context) error {
 	if r.cancel == nil {
 		return nil // nunca subiu
 	}
@@ -171,12 +200,13 @@ func (r *syslogReceiver) Shutdown(ctx context.Context) error {
 	for _, conn := range r.conns {
 		_ = conn.Close()
 	}
-	var err error
-	if r.tcp != nil {
-		err = r.tcp.Shutdown(ctx)
+	var stopping sync.WaitGroup
+	for _, s := range r.streams {
+		stopping.Go(s.shutdown)
 	}
+	stopping.Wait()
 	r.readers.Wait()
 	r.batcher.close()
 	r.cancel()
-	return err
+	return nil
 }

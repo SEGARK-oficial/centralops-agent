@@ -1,0 +1,42 @@
+[Unit]
+Description=Agente do CentralOps (syslog)
+Documentation=https://github.com/SEGARK-oficial/centralops-agent
+Wants=network-online.target
+After=network-online.target
+# Sem registro o serviço não sobe, e o status diz por quê.
+AssertPathExists=/etc/centralops-agent/token
+StartLimitIntervalSec=0
+
+[Service]
+User=centralops-agent
+Group=centralops-agent
+EnvironmentFile=/etc/centralops-agent/agent.env
+Environment=GOMEMLIMIT=400MiB
+ExecStart=/usr/bin/centralops-agent --config=/etc/centralops-agent/config.yaml
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+MemoryMax=512M
+LimitNOFILE=65536
+StateDirectory=centralops-agent
+StateDirectoryMode=0700
+
+# Só a porta 514, sem root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
