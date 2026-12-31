@@ -2,10 +2,17 @@ package syslogreceiver
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,7 +47,7 @@ func start(t *testing.T, cfg *Config, next consumer.Logs) (*syslogReceiver, *com
 	set := receivertest.NewNopSettings(Type)
 	set.TelemetrySettings = tel.NewTelemetrySettings()
 	set.ID = component.NewID(Type)
-	r, err := newSyslogReceiver(t.Context(), set, cfg, next)
+	r, err := newSyslogReceiver(set, cfg, next)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,15 +55,6 @@ func start(t *testing.T, cfg *Config, next consumer.Logs) (*syslogReceiver, *com
 		t.Fatal(err)
 	}
 	return r, tel
-}
-
-func freeTCPAddr(t *testing.T) string {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	return l.Addr().String()
 }
 
 func send(t *testing.T, network, addr string, lines ...string) {
@@ -102,10 +100,9 @@ func lines(batches []plog.Logs) (out []line) {
 
 // UDP e TCP saem no MESMO lote, com origem e transporte, e a linha segue crua.
 func TestUDPAndTCPShareTheBatch(t *testing.T) {
-	addr := freeTCPAddr(t)
 	cfg := load(t, map[string]any{
 		"udp":   map[string]any{"endpoint": "127.0.0.1:0", "sockets": 1},
-		"tcp":   map[string]any{"listen_address": addr},
+		"tcp":   map[string]any{"endpoint": "127.0.0.1:0"},
 		"batch": map[string]any{"max_events": 4, "flush_interval": "1h"},
 	})
 	sink := &consumertest.LogsSink{}
@@ -113,15 +110,15 @@ func TestUDPAndTCPShareTheBatch(t *testing.T) {
 	defer func() { _ = r.Shutdown(context.Background()) }()
 
 	send(t, "udp", r.conns[0].LocalAddr().String(), "<13>um\r\n", "\n", "<13>dois \x00")
-	send(t, "tcp", addr, "<13>três\n<13>quatro\n")
+	send(t, "tcp", r.streams[0].listener.Addr().String(), "<13>três\n<13>quatro\n")
 	eventually(t, "um lote de 4", func() bool { return sink.LogRecordCount() == 4 })
 	if n := len(sink.AllLogs()); n != 1 {
 		t.Fatalf("queria 1 lote, vieram %d", n)
 	}
 	got := lines(sink.AllLogs())
 	for _, want := range []line{
-		{"<13>um", "IP.UDP", "127.0.0.1"}, {"<13>dois ", "IP.UDP", "127.0.0.1"},
-		{"<13>três", "IP.TCP", "127.0.0.1"}, {"<13>quatro", "IP.TCP", "127.0.0.1"},
+		{"<13>um", "udp", "127.0.0.1"}, {"<13>dois ", "udp", "127.0.0.1"},
+		{"<13>três", "tcp", "127.0.0.1"}, {"<13>quatro", "tcp", "127.0.0.1"},
 	} {
 		if !slices.Contains(got, want) {
 			t.Errorf("faltou %+v em %+v", want, got)
@@ -143,7 +140,7 @@ func TestBatchLimits(t *testing.T) {
 			sink := &consumertest.LogsSink{}
 			b := newBatcher(cfg.Batch, sink, componenttest.NewNopTelemetrySettings().Logger, nil)
 			for range 4 {
-				b.addUDP([]byte("dez bytes!"), "192.0.2.10", time.Now())
+				b.add([]byte("dez bytes!"), "udp", "192.0.2.10", time.Now())
 			}
 			b.start(t.Context())
 			defer b.close()
@@ -167,9 +164,8 @@ func TestTCPBackpressureLosesNothing(t *testing.T) {
 		<-open
 		return sink.ConsumeLogs(ctx, l)
 	})
-	addr := freeTCPAddr(t)
 	cfg := load(t, map[string]any{
-		"tcp":   map[string]any{"listen_address": addr},
+		"tcp":   map[string]any{"endpoint": "127.0.0.1:0"},
 		"batch": map[string]any{"max_events": 10, "flush_interval": "10ms"},
 	})
 	r, _ := start(t, cfg, next)
@@ -178,7 +174,7 @@ func TestTCPBackpressureLosesNothing(t *testing.T) {
 	for i := range msgs {
 		msgs[i] = fmt.Sprintf("<13>seq=%d\n", i)
 	}
-	send(t, "tcp", addr, msgs...)
+	send(t, "tcp", r.streams[0].listener.Addr().String(), msgs...)
 	time.Sleep(300 * time.Millisecond)
 	if n := sink.LogRecordCount(); n != 0 {
 		t.Fatalf("%d eventos passaram pela fila fechada", n)
@@ -194,6 +190,178 @@ func TestTCPBackpressureLosesNothing(t *testing.T) {
 	}
 }
 
+// tlsFiles grava um certificado de servidor e devolve o cliente que confia nele.
+func tlsFiles(t *testing.T) (cert, key string, client *tls.Config) {
+	t.Helper()
+	s := httptest.NewUnstartedServer(nil)
+	s.StartTLS()
+	defer s.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(s.Certificate())
+	der, err := x509.MarshalPKCS8PrivateKey(s.TLS.Certificates[0].PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	cert, key = filepath.Join(dir, "srv.crt"), filepath.Join(dir, "srv.key")
+	for path, block := range map[string]*pem.Block{
+		cert: {Type: "CERTIFICATE", Bytes: s.Certificate().Raw}, key: {Type: "PRIVATE KEY", Bytes: der},
+	} {
+		if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return cert, key, &tls.Config{RootCAs: pool, ServerName: "example.com"}
+}
+
+// Contagem de octetos, mensagem de várias linhas e silêncio no meio, em TCP e TLS.
+func TestStreamFraming(t *testing.T) {
+	cert, key, client := tlsFiles(t)
+	cfg := load(t, map[string]any{
+		"tcp":   map[string]any{"endpoint": "127.0.0.1:0"},
+		"tls":   map[string]any{"endpoint": "127.0.0.1:0", "cert_file": cert, "key_file": key},
+		"batch": map[string]any{"flush_interval": "10ms"},
+	})
+	for i, name := range []string{"tcp", "tls"} {
+		t.Run(name, func(t *testing.T) {
+			sink := &consumertest.LogsSink{}
+			r, _ := start(t, cfg, sink)
+			defer func() { _ = r.Shutdown(context.Background()) }()
+			conn, err := net.Dial("tcp", r.streams[i].listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if name == "tls" {
+				conn = tls.Client(conn, client)
+			}
+			defer conn.Close()
+			write := func(s string) {
+				if _, err := conn.Write([]byte(s)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write("9 <13>a\nb\nc<13>sem tamanho\ncontinua\n")
+			// O silêncio fecha a segunda mensagem sem a conexão fechar...
+			eventually(t, "duas mensagens", func() bool { return sink.LogRecordCount() == 2 })
+			// ...e a conexão continua servindo depois dele.
+			write("<13>depois\n<13>fim\x00")
+			eventually(t, "quatro mensagens", func() bool { return sink.LogRecordCount() == 4 })
+			var got []string
+			for _, l := range lines(sink.AllLogs()) {
+				if l.transport != name || l.peer != "127.0.0.1" {
+					t.Errorf("origem errada: %+v", l)
+				}
+				got = append(got, l.body)
+			}
+			wantFrames(t, got, "<13>a\nb\nc", "<13>sem tamanho\ncontinua", "<13>depois", "<13>fim")
+		})
+	}
+}
+
+func TestDatagramWithSeveralMessages(t *testing.T) {
+	cfg := load(t, map[string]any{
+		"udp":   map[string]any{"endpoint": "127.0.0.1:0", "sockets": 1},
+		"batch": map[string]any{"flush_interval": "10ms"},
+	})
+	sink := &consumertest.LogsSink{}
+	r, _ := start(t, cfg, sink)
+	defer func() { _ = r.Shutdown(context.Background()) }()
+	send(t, "udp", r.conns[0].LocalAddr().String(), "<13>um\n<13>dois\ncontinua\n", "9 <13>três", "sem pri")
+	eventually(t, "quatro mensagens", func() bool { return sink.LogRecordCount() == 4 })
+	var got []string
+	for _, l := range lines(sink.AllLogs()) {
+		got = append(got, l.body)
+	}
+	wantFrames(t, got, "<13>um", "<13>dois\ncontinua", "<13>três", "sem pri")
+}
+
+func active(r *syslogReceiver) int {
+	r.streams[0].mu.Lock()
+	defer r.streams[0].mu.Unlock()
+	return len(r.streams[0].conns)
+}
+
+func TestConnectionLimitPerIP(t *testing.T) {
+	cfg := load(t, map[string]any{"tcp": map[string]any{"endpoint": "127.0.0.1:0", "max_connections_per_ip": 2}})
+	r, _ := start(t, cfg, &consumertest.LogsSink{})
+	defer func() { _ = r.Shutdown(context.Background()) }()
+	s := r.streams[0]
+	open := func() net.Conn {
+		c, err := net.Dial("tcp", s.listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	first := open()
+	open()
+	eventually(t, "duas conexões", func() bool { return active(r) == 2 })
+	third := open()
+	_ = third.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := third.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("a terceira conexão ficou aberta: %v", err)
+	}
+	first.Close()
+	eventually(t, "a vaga voltar", func() bool { return active(r) == 1 })
+	open()
+	eventually(t, "a conexão nova", func() bool { return active(r) == 2 })
+}
+
+// Encerrar entrega o que o kernel já recebeu: para o remetente, ele foi entregue.
+func TestShutdownReadsWhatAlreadyArrived(t *testing.T) {
+	const total = 20_000
+	cfg := load(t, map[string]any{"tcp": map[string]any{"endpoint": "127.0.0.1:0"}, "batch": map[string]any{"flush_interval": "1h"}})
+	sink := &consumertest.LogsSink{}
+	r, _ := start(t, cfg, sink)
+	var all strings.Builder
+	for i := range total {
+		fmt.Fprintf(&all, "<13>seq=%d\n", i)
+	}
+	conn, err := net.Dial("tcp", r.streams[0].listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close() // continua aberta durante o encerramento
+	eventually(t, "a conexão ser atendida", func() bool { return active(r) == 1 })
+	if _, err := conn.Write([]byte(all.String())); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := sink.LogRecordCount(); n != total {
+		t.Fatalf("entregou %d de %d", n, total)
+	}
+}
+
+// Um remetente que não para não pode segurar o encerramento.
+func TestShutdownCutsASenderThatNeverStops(t *testing.T) {
+	cfg := load(t, map[string]any{"tcp": map[string]any{"endpoint": "127.0.0.1:0"}})
+	r, _ := start(t, cfg, &consumertest.LogsSink{})
+	conn, err := net.Dial("tcp", r.streams[0].listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	go func() {
+		for {
+			if _, err := conn.Write([]byte("<13>x\n")); err != nil {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	eventually(t, "a conexão ser atendida", func() bool { return active(r) == 1 })
+	began := time.Now()
+	if err := r.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(began); took > drainLimit+time.Second {
+		t.Fatalf("encerrou em %s", took)
+	}
+}
+
 func TestShutdownFlushesMemory(t *testing.T) {
 	cfg := load(t, map[string]any{
 		"udp":   map[string]any{"endpoint": "127.0.0.1:0", "sockets": 1},
@@ -203,7 +371,7 @@ func TestShutdownFlushesMemory(t *testing.T) {
 	r, tel := start(t, cfg, sink)
 	send(t, "udp", r.conns[0].LocalAddr().String(), "<13>a", "<13>b")
 	eventually(t, "leitura do socket", func() bool {
-		return sum(t, tel, "centralops_agent_udp_received_datagrams") == 2
+		return sum(t, tel, "centralops_agent_received_events") == 2
 	})
 	if err := r.Shutdown(t.Context()); err != nil {
 		t.Fatal(err)
@@ -227,7 +395,7 @@ func TestShutdownWithFullQueueCountsLoss(t *testing.T) {
 	r, tel := start(t, cfg, next)
 	send(t, "udp", r.conns[0].LocalAddr().String(), "<13>a", "<13>b", "<13>c")
 	eventually(t, "leitura do socket", func() bool {
-		return sum(t, tel, "centralops_agent_udp_received_datagrams") == 3
+		return sum(t, tel, "centralops_agent_received_events") == 3
 	})
 	began := time.Now()
 	if err := r.Shutdown(t.Context()); err != nil {
@@ -251,6 +419,10 @@ func TestValidate(t *testing.T) {
 		"sem intervalo":       {"udp": udp, "batch": map[string]any{"flush_interval": "0s"}},
 		"lote de zero bytes":  {"udp": udp, "batch": map[string]any{"max_bytes": 0}},
 		"lote de zero linhas": {"udp": udp, "batch": map[string]any{"max_events": 0}},
+		"tcp sem porta":       {"tcp": map[string]any{"endpoint": ""}},
+		"tcp sem conexões":    {"tcp": map[string]any{"max_connections": 0}},
+		"tls sem certificado": {"tls": map[string]any{"endpoint": "127.0.0.1:0"}},
+		"mensagem gigante":    {"udp": udp, "max_message_bytes": 2 << 20},
 	} {
 		cfg := createDefaultConfig().(*Config)
 		if err := confmap.NewFromStringMap(conf).Unmarshal(cfg); err != nil {

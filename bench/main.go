@@ -49,8 +49,10 @@ func main() {
 		eps := fs.Int("eps", 10000, "eventos por segundo")
 		secs := fs.Float64("seg", 40, "duração")
 		sources := fs.Int("fontes", 1, "sockets de origem")
+		network := fs.String("rede", "udp", "udp ou tcp")
+		first := fs.Int("de", 0, "primeiro número de sequência")
 		_ = fs.Parse(os.Args[2:])
-		generate(*addr, *eps, *secs, *sources)
+		generate(*network, *addr, *eps, *secs, *sources, *first)
 	}
 }
 
@@ -69,6 +71,8 @@ type server struct {
 	inWindow int
 	seen     map[int]bool    // seq já recebida
 	batches  map[string]bool // X-CentralOps-Batch-Id já gravado
+	enrolled bool            // o código só vale uma vez
+	beat     json.RawMessage // último sinal do agente
 	stats    stats
 }
 
@@ -84,6 +88,8 @@ type stats struct {
 	RSS        int `json:"rss_mb"`             // do agente
 	CPU        int `json:"cpu_ms"`             // do agente, acumulado
 	Lost       int `json:"perdidos_no_agente"` // do agente
+
+	Beat json.RawMessage `json:"sinal,omitempty"`
 }
 
 func (s *server) run() {
@@ -105,7 +111,29 @@ func (s *server) run() {
 	}
 }
 
+// A credencial da bancada, no formato do CentralOps.
+const (
+	enrollCode = "coe_7_bancada"
+	agentToken = "coa_7_bancada"
+)
+
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/api/ingest/agent/enroll" {
+		s.enroll(w, r)
+		return
+	}
+	if r.Header.Get("Authorization") != "Bearer "+agentToken {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if r.URL.Path == "/api/ingest/agent/heartbeat" {
+		raw, _ := io.ReadAll(r.Body)
+		s.mu.Lock()
+		s.beat = raw
+		s.mu.Unlock()
+		fmt.Fprint(w, `{"ok":true}`)
+		return
+	}
 	s.first.Do(func() {
 		if s.downFor > 0 {
 			time.AfterFunc(s.downAt, func() { log.Print("servidor fora"); _ = s.http.Close() })
@@ -142,6 +170,19 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.store(r.Header.Get("X-CentralOps-Batch-Id"), seqs)
 	w.Header().Set("Content-Type", "application/json")
 	fmt.Fprintf(w, `{"accepted":%d}`, len(seqs))
+}
+
+func (s *server) enroll(w http.ResponseWriter, r *http.Request) {
+	var body struct{ Code string }
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.enrolled || body.Code != enrollCode {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	s.enrolled = true
+	fmt.Fprintf(w, `{"agent_id":7,"name":"Bancada","token":%q}`, agentToken)
 }
 
 func seqOf(line []byte) int {
@@ -210,6 +251,7 @@ func (s *server) report() {
 	st.QueueBytes = int(m["otelcol_exporter_queue_size"])
 	st.RSS = int(m["otelcol_process_memory_rss"] / 1e6)
 	st.CPU = int(m["otelcol_process_cpu_seconds"] * 1000)
+	st.Beat = s.beat
 	out, _ := json.Marshal(st)
 	fmt.Println(string(out))
 }
@@ -233,10 +275,10 @@ func (s *server) certificate() tls.Certificate {
 
 // ── gerador ─────────────────────────────────────────────────────────────────
 
-func generate(addr string, eps int, secs float64, sources int) {
+func generate(network, addr string, eps int, secs float64, sources, first int) {
 	conns := make([]net.Conn, sources)
 	for i := range conns {
-		c, err := net.Dial("udp", addr)
+		c, err := net.Dial(network, addr)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -251,7 +293,7 @@ func generate(addr string, eps int, secs float64, sources int) {
 				time.Sleep(lead)
 			}
 		}
-		line := fortigate(n)
+		line := append(fortigate(first+n), '\n')
 		size = len(line)
 		_, _ = conns[n%sources].Write(line) // agente fora do ar também conta como enviado
 	}

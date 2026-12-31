@@ -1,12 +1,12 @@
 #!/bin/bash
 # Bancada do agente em Docker: 2 CPUs e 1 GB somando agente, servidor falso e gerador.
-#   docker build -t centralops-agent edge-agent
-#   edge-agent/bench/run.sh carga <eps> [fontes]      40 s de carga (SEG muda a duração:
-#                                                     SEG=0.5 com eps alto é uma rajada)
-#   edge-agent/bench/run.sh queda <eps>               servidor fora por 30 s
-#   edge-agent/bench/run.sh kill  <eps>               kill -9 escoando a fila, e religa
-#   edge-agent/bench/run.sh kill-vivo <eps>           kill -9 com o gerador ainda enviando
-#   edge-agent/bench/run.sh pausa <eps>               agente congelado por 1 s (snapshot de VM)
+#   docker build -t centralops-agent .
+#   bench/run.sh carga <eps> [fontes]   40 s de carga (SEG muda a duração:
+#                                       SEG=0.5 com eps alto é uma rajada)
+#   bench/run.sh queda <eps>            servidor fora por 30 s
+#   bench/run.sh kill  <eps>            kill -9 escoando a fila, e religa
+#   bench/run.sh kill-vivo <eps>        kill -9 com o gerador ainda enviando
+#   bench/run.sh pausa <eps>            agente congelado por 1 s (snapshot de VM)
 # Ambiente: IMAGE, SOCKETS (1), CPUS_AGENT (1.0), RCVBUF (212992, o rmem_max comum do
 # Linux; o do Docker Desktop é maior), CAP=1 dá NET_ADMIN (buffer acima de rmem_max).
 set -euo pipefail
@@ -41,13 +41,13 @@ sleep 1
 docker run -d --name $p-rede --network $p --network-alias agente --cpus 0.01 --memory 16m alpine:3.20 sleep 600 >/dev/null
 docker run -d --name $p-agente --network container:$p-rede --cpus "${CPUS_AGENT:-1.0}" --memory 512m --memory-swap 512m \
   ${CAP:+--cap-add NET_ADMIN --user 0} -v $p-ca:/shared:ro -v "$here/config.yaml:/etc/centralops-agent/config.yaml:ro" \
-  -e CENTRALOPS_INGEST_TOKEN=bancada -e SOCKETS="${SOCKETS:-1}" -e RCVBUF="${RCVBUF:-212992}" "$image" >/dev/null
+  -v "$here/token:/etc/centralops-agent/token:ro" -e SOCKETS="${SOCKETS:-1}" -e RCVBUF="${RCVBUF:-212992}" "$image" >/dev/null
 sleep 2
 last() { docker logs $p-servidor 2>/dev/null | tail -1; }
 field() { last | sed -E "s/.*\"$1\":([0-9]+).*/\1/"; }
 
 docker run -d --name $p-gerador --network $p --cpus 0.4 --memory 128m --memory-swap 128m \
-  -v "$work/bench:/bench:ro" alpine:3.20 /bench gerador -addr agente:514 -eps "$eps" -seg $secs -fontes "$sources" >/dev/null
+  -v "$work/bench:/bench:ro" alpine:3.20 /bench gerador -addr agente:514 -eps "$eps" -seg "$secs" -fontes "$sources" >/dev/null
 if [ "$mode" = kill-vivo ]; then
   sleep 10; docker kill -s KILL $p-agente >/dev/null; docker start $p-agente >/dev/null
 fi
