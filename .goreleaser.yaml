@@ -22,12 +22,9 @@ archives:
   - name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files:
       - LICENSE
-      - src: build/THIRD_PARTY_LICENSES
-        dst: .
-      - src: packaging/config.yaml
-        dst: .
-      - src: packaging/centralops-agent.service
-        dst: .
+      - { src: build/THIRD_PARTY_LICENSES, strip_parent: true }
+      - { src: packaging/config.yaml, strip_parent: true }
+      - { src: packaging/centralops-agent.service, strip_parent: true }
 
 nfpms:
   - package_name: centralops-agent
