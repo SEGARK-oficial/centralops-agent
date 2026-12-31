@@ -1,0 +1,95 @@
+version: 2
+project_name: centralops-agent
+
+# Montagem de teste (goreleaser release --snapshot). VERSAO existe para o e2e, que
+# precisa de duas versões para testar a atualização.
+snapshot:
+  version_template: '{{ envOrDefault "VERSAO" "0.0.0-dev" }}'
+
+before:
+  hooks:
+    - sh -c "mkdir -p build && packaging/licencas.sh > build/THIRD_PARTY_LICENSES"
+
+builds:
+  - env: [CGO_ENABLED=0]
+    goos: [linux]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X main.version={{ .Version }}"]
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - src: build/THIRD_PARTY_LICENSES
+        dst: .
+      - src: packaging/config.yaml
+        dst: .
+      - src: packaging/centralops-agent.service
+        dst: .
+
+nfpms:
+  - package_name: centralops-agent
+    file_name_template: "{{ .PackageName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [deb, rpm]
+    vendor: SEGARK
+    maintainer: SEGARK <support@segark.com>
+    homepage: https://github.com/SEGARK-oficial/centralops-agent
+    description: |-
+      Agente de coleta do CentralOps.
+      Recebe syslog na rede local, guarda em disco e entrega por HTTPS.
+    license: AGPL-3.0-only
+    section: admin
+    mtime: "{{ .CommitDate }}"
+    bindir: /usr/bin
+    contents:
+      - dst: /etc/centralops-agent
+        type: dir
+        file_info: { mode: 0750, owner: root, group: centralops-agent }
+      - src: packaging/config.yaml
+        dst: /etc/centralops-agent/config.yaml
+        type: config|noreplace
+        file_info: { mode: 0640, owner: root, group: centralops-agent }
+      - src: packaging/centralops-agent.service
+        dst: /usr/lib/systemd/system/centralops-agent.service
+        file_info: { mode: 0644 }
+      - src: packaging/10-centralops-agent.conf
+        dst: /usr/lib/sysctl.d/10-centralops-agent.conf
+        file_info: { mode: 0644 }
+      - src: LICENSE
+        dst: /usr/share/doc/centralops-agent/copyright
+        file_info: { mode: 0644 }
+      - src: build/THIRD_PARTY_LICENSES
+        dst: /usr/share/doc/centralops-agent/THIRD_PARTY_LICENSES
+        file_info: { mode: 0644 }
+    scripts:
+      preinstall: packaging/preinstall.sh
+      postinstall: packaging/postinstall.sh
+      preremove: packaging/preremove.sh
+      postremove: packaging/postremove.sh
+    rpm:
+      buildhost: centralops-agent
+    overrides:
+      deb: { dependencies: [passwd, ca-certificates] }
+      rpm: { dependencies: [shadow-utils, ca-certificates] }
+
+checksum:
+  name_template: SHA256SUMS
+
+sboms:
+  - artifacts: archive
+
+signs:
+  - cmd: cosign
+    artifacts: checksum
+    signature: "${artifact}.sigstore.json"
+    args: [sign-blob, "--bundle=${signature}", --yes, "${artifact}"]
+
+release:
+  prerelease: auto
+
+changelog:
+  use: github
+  filters:
+    exclude: ["^test", "^ci", "^chore"]
