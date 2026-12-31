@@ -43,6 +43,9 @@ until_ok "porta 514 aberta" sh -c "ss -lun | grep -q ':514 ' && ss -ltn | grep -
 /e2e/bench gerador -rede tcp -addr 127.0.0.1:514 -eps 2000 -seg 1 -de 4000 >/dev/null
 until_ok "6000 eventos no servidor: $(last)" is unicos 6000
 
+# Num serviço saudável o log não tem aviso (o do buffer depende do rmem_max do host).
+journalctl -u $svc --no-pager -o cat | grep -E "	(warn|error)	" | grep -v rmem_max && die "aviso no log de um serviço saudável"
+
 step "o sinal de vida leva os números certos"
 beat() { systemctl restart $svc; }  # o primeiro sinal sai 3 s depois da subida
 until_ok "sinal" sh -c "tail -1 /tmp/servidor.log | grep -q '\"sinal\":{'"

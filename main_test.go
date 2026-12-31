@@ -83,7 +83,7 @@ func TestEnrollWritesCredentialAndKeepsOtherSettings(t *testing.T) {
 	if entries, _ := os.ReadDir(e.configDir); len(entries) != 2 {
 		t.Errorf("sobrou arquivo temporário: %v", entries)
 	}
-	if strings.Contains(out.String(), "segredo") || !strings.Contains(out.String(), `"Matriz"`) {
+	if strings.Contains(out.String(), "segredo") || !strings.Contains(out.String(), `"Matriz"`) || !strings.Contains(out.String(), "systemctl restart") {
 		t.Errorf("saída: %s", out.String())
 	}
 	if len(c.got) != 1 || c.got[0]["code"] != "coe_7_abc_def" || c.got[0]["path"] != "/api/ingest/agent/enroll" || c.got[0]["hostname"] == "" {
@@ -142,8 +142,12 @@ func TestEnrollRefusesAnotherAgentsQueue(t *testing.T) {
 	if err := os.WriteFile(queue, []byte("eventos"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.run(io.Discard); err != nil { // o mesmo agente, com código novo
+	var out bytes.Buffer
+	if err := e.run(&out); err != nil { // o mesmo agente, com código novo
 		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "restart") {
+		t.Errorf("pediu reinício sem precisar: %s", out.String())
 	}
 	e.code = "coe_8_abc"
 	sent := len(c.got)

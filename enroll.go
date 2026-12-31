@@ -98,13 +98,20 @@ func (e *enrollment) run(out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	before := env.bytes()
 	env.set(envURL, base)
 	env.set(envAgentID, agentID)
 	env.set(envCA, e.caFile)
 	if err := errors.Join(writeFile(tokenPath, []byte(r.Token+"\n")), writeFile(envPath, env.bytes())); err != nil {
 		return fmt.Errorf("o CentralOps aceitou o registro, mas a credencial não foi gravada; gere outro código: %w", err)
 	}
-	fmt.Fprintf(out, "Pronto. Este servidor é o agente %q no CentralOps.\n\nPara começar a receber:\n  sudo systemctl enable --now %s\n\nSe o serviço já estava ligado:\n  sudo systemctl restart %s\n", r.Name, name, name)
+	fmt.Fprintf(out, "Pronto. Este servidor é o agente %q no CentralOps.\n\nPara começar a receber:\n  sudo systemctl enable --now %s\n\n", r.Name, name)
+	if bytes.Equal(before, env.bytes()) {
+		fmt.Fprintln(out, "Se o serviço já estava ligado, ele usa a credencial nova sozinho.")
+	} else {
+		// O systemd só lê o agent.env quando o serviço sobe.
+		fmt.Fprintf(out, "Se o serviço já estava ligado:\n  sudo systemctl restart %s\n", name)
+	}
 	return nil
 }
 

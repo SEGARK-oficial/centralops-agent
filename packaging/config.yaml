@@ -46,9 +46,9 @@ service:
       receivers: [centralops_syslog]
       exporters: [centralops]
   telemetry:
-    # Sem isto, cada linha do journal repete nome, versão e um id aleatório.
-    resource: { service.name: null, service.version: null, service.instance.id: null }
     logs:
+      # Sem isto, cada linha do journal repete nome, versão e um id aleatório.
+      disable_zap_resource: true
       encoding: console
       disable_stacktrace: true
       disable_caller: true
