@@ -88,6 +88,6 @@ ss -lun | grep -q ':514 ' && die "a porta continua aberta"
 [ ! -e /usr/bin/centralops-agent ] || die "o binário ficou"
 if [ "$kind" = deb ]; then
   apt-get purge -y -qq centralops-agent >/dev/null 2>&1
-  [ ! -e $cfg/token ] && [ ! -e /var/lib/centralops-agent ] || die "purge deixou a credencial ou a fila"
+  if [ -e $cfg/token ] || [ -e /var/lib/centralops-agent ]; then die "purge deixou a credencial ou a fila"; fi
 fi
 echo "OK: $kind"
